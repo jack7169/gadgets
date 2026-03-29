@@ -1,0 +1,562 @@
+#!/bin/bash
+###############################################################################
+# borg-cold-watchdog — USB drive hotplug manager for mergerfs + Borg
+#
+# Monitors two USB drives (WDC HDD + Samsung T5 SSD), manages a mergerfs pool,
+# handles disconnects/reconnects gracefully, and gates Borg backups.
+#
+# Usage:
+#   /boot/config/plugins/borg-cold/borg-cold-watchdog        # run as daemon
+#   /boot/config/plugins/borg-cold/borg-cold-watchdog status  # print state
+###############################################################################
+
+set -o pipefail
+
+CONF="/boot/config/plugins/borg-cold/borg-cold.conf"
+[ -f "$CONF" ] && source "$CONF" || { echo "Missing $CONF"; exit 1; }
+
+# === State ===
+declare -A DRIVE_STATE        # wdc|t5 → ABSENT|HEALTHY|DEGRADED
+declare -A DRIVE_MOUNT        # wdc|t5 → mount path
+declare -A DRIVE_SERIAL       # wdc|t5 → serial
+declare -A DRIVE_BLOCKDEV     # wdc|t5 → current /dev/sdX (discovered dynamically)
+declare -A PREV_BTRFS_ERRORS  # wdc|t5 → last known error count
+declare -A LAST_NOTIFY        # event_key → epoch of last notification
+
+DRIVE_STATE[wdc]="ABSENT"; DRIVE_STATE[t5]="ABSENT"
+DRIVE_MOUNT[wdc]="$WDC_MOUNT"; DRIVE_MOUNT[t5]="$T5_MOUNT"
+DRIVE_SERIAL[wdc]="$WDC_SERIAL"; DRIVE_SERIAL[t5]="$T5_SERIAL"
+PREV_BTRFS_ERRORS[wdc]=0; PREV_BTRFS_ERRORS[t5]=0
+
+POOL_STATE="DOWN"
+LAST_HEALTH_CHECK=0
+LAST_POOL_VERIFY=0
+BORG_STARTED=false
+
+# === Setup ===
+mkdir -p "$RUN_DIR" "$HEALTH_DIR"
+
+# === Logging ===
+log() {
+    local level="$1"; shift
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $*" >> "$LOG_FILE"
+    [ "$level" = "ERROR" ] && echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $*" >&2
+}
+
+rotate_log() {
+    local lines
+    lines=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
+    if [ "$lines" -gt "$LOG_MAX_LINES" ]; then
+        tail -n $((LOG_MAX_LINES / 2)) "$LOG_FILE" > "${LOG_FILE}.tmp"
+        mv "${LOG_FILE}.tmp" "$LOG_FILE"
+    fi
+}
+
+# === Notifications ===
+notify() {
+    local message="$1" severity="${2:-normal}" key="${3:-$1}"
+
+    # Rate limit
+    local now
+    now=$(date +%s)
+    local last="${LAST_NOTIFY[$key]:-0}"
+    if (( now - last < NOTIFY_COOLDOWN )); then
+        return
+    fi
+    LAST_NOTIFY[$key]=$now
+
+    /usr/local/emhttp/webGui/scripts/notify \
+        -e "borg-cold" -s "Cold Storage" -d "$message" -i "$severity" 2>/dev/null
+    log "NOTIFY" "[$severity] $message"
+}
+
+# === Drive Discovery ===
+# Find block device name (sdX) for a drive by its serial number
+find_blockdev() {
+    local serial="$1"
+    local link
+    for link in /dev/disk/by-id/*"${serial}"*; do
+        [ -e "$link" ] || continue
+        local target
+        target=$(readlink -f "$link")
+        # Want the whole disk, not a partition
+        echo "$target" | grep -qE 'sd[a-z]$' && { echo "$target"; return 0; }
+    done
+    return 1
+}
+
+# === Drive Health Check ===
+# Returns: 0=HEALTHY, 1=DEGRADED, 2=ABSENT
+check_drive() {
+    local name="$1"
+    local mount="${DRIVE_MOUNT[$name]}"
+    local serial="${DRIVE_SERIAL[$name]}"
+
+    # Layer 1: Block device exists?
+    local bdev
+    bdev=$(find_blockdev "$serial") || return 2
+    DRIVE_BLOCKDEV[$name]="$bdev"
+
+    # Layer 2: Filesystem mounted?
+    mountpoint -q "$mount" 2>/dev/null || return 2
+
+    # Layer 3: Mounted read-write? (btrfs remounts RO on errors)
+    if grep " ${mount} " /proc/mounts | grep -q '[, ]ro[, ]'; then
+        return 1
+    fi
+
+    # Layer 4: I/O functional? (5s timeout)
+    if ! timeout 5 stat -f "$mount" >/dev/null 2>&1; then
+        return 1
+    fi
+
+    return 0
+}
+
+# === Pool Management ===
+pool_has_branch() {
+    local mount="$1"
+    local branches
+    branches=$(getfattr -n user.mergerfs.branches --only-values "${POOL_MOUNT}/.mergerfs" 2>/dev/null) || return 1
+    echo "$branches" | grep -q "$mount"
+}
+
+pool_add_branch() {
+    local mount="$1"
+    if mountpoint -q "$POOL_MOUNT" 2>/dev/null; then
+        # Pool exists, add branch via xattr
+        if ! pool_has_branch "$mount"; then
+            setfattr -n user.mergerfs.branches -v "+>$mount" "${POOL_MOUNT}/.mergerfs" 2>/dev/null
+            log "INFO" "Added branch $mount to pool"
+        fi
+    fi
+}
+
+pool_remove_branch() {
+    local mount="$1"
+    if mountpoint -q "$POOL_MOUNT" 2>/dev/null; then
+        if pool_has_branch "$mount"; then
+            # Check how many branches remain
+            local branch_count
+            branch_count=$(getfattr -n user.mergerfs.branches --only-values "${POOL_MOUNT}/.mergerfs" 2>/dev/null | tr ':' '\n' | grep -c '.')
+            if [ "$branch_count" -le 1 ]; then
+                # Last branch — must do full teardown
+                log "WARN" "Removing last branch — full pool teardown"
+                fusermount -uz "$POOL_MOUNT" 2>/dev/null
+            else
+                setfattr -n user.mergerfs.branches -v "-$mount" "${POOL_MOUNT}/.mergerfs" 2>/dev/null
+                log "INFO" "Removed branch $mount from pool"
+            fi
+        fi
+    fi
+}
+
+pool_create() {
+    # Build branch list from healthy drives
+    local branches=""
+    for name in wdc t5; do
+        if [ "${DRIVE_STATE[$name]}" = "HEALTHY" ]; then
+            [ -n "$branches" ] && branches="${branches}:"
+            branches="${branches}${DRIVE_MOUNT[$name]}"
+        fi
+    done
+
+    [ -z "$branches" ] && return 1
+
+    mkdir -p "$POOL_MOUNT"
+    mergerfs "$branches" "$POOL_MOUNT" -o "$MERGERFS_OPTS" 2>/dev/null
+    if mountpoint -q "$POOL_MOUNT" 2>/dev/null; then
+        log "INFO" "Created mergerfs pool with branches: $branches"
+        return 0
+    else
+        log "ERROR" "Failed to create mergerfs pool"
+        return 1
+    fi
+}
+
+pool_teardown() {
+    if mountpoint -q "$POOL_MOUNT" 2>/dev/null; then
+        fusermount -uz "$POOL_MOUNT" 2>/dev/null
+        log "INFO" "Pool torn down"
+    fi
+}
+
+# === Borg Container Management ===
+start_borg() {
+    if ! $BORG_STARTED; then
+        if docker ps -a --format '{{.Names}}' | grep -q "^${BORG_CONTAINER}$"; then
+            docker start "$BORG_CONTAINER" >/dev/null 2>&1
+            log "INFO" "Started Borg container"
+            BORG_STARTED=true
+        fi
+    fi
+}
+
+stop_borg() {
+    if $BORG_STARTED; then
+        docker stop "$BORG_CONTAINER" >/dev/null 2>&1
+        log "INFO" "Stopped Borg container"
+        BORG_STARTED=false
+    fi
+}
+
+# === Backup Lock ===
+backup_in_progress() {
+    local lockfile="${RUN_DIR}/backup.lock"
+    [ -f "$lockfile" ] || return 1
+    local pid
+    pid=$(cat "$lockfile" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+wait_for_backup() {
+    if backup_in_progress; then
+        log "WARN" "Backup in progress, waiting up to ${BACKUP_LOCK_TIMEOUT}s..."
+        local waited=0
+        while backup_in_progress && [ "$waited" -lt "$BACKUP_LOCK_TIMEOUT" ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if backup_in_progress; then
+            log "WARN" "Backup still running after ${BACKUP_LOCK_TIMEOUT}s, proceeding anyway"
+        fi
+    fi
+}
+
+# === Recovery ===
+attempt_recovery() {
+    local name="$1"
+    local mount="${DRIVE_MOUNT[$name]}"
+    local bdev="${DRIVE_BLOCKDEV[$name]}"
+
+    log "INFO" "Attempting recovery for $name..."
+
+    # Try unmount and remount
+    umount "$mount" 2>/dev/null
+    sleep 2
+
+    # Find partition device
+    local part="${bdev}1"
+    [ -b "$part" ] || part="$bdev"
+
+    # For encrypted drives (WDC), we can't remount — UD must handle it
+    # For unencrypted btrfs (T5), try direct remount
+    if [ "$name" = "t5" ] && [ -b "$part" ]; then
+        # Reset error counters
+        mount -o noatime,ssd,space_cache=v2 "$part" "$mount" 2>/dev/null
+        if mountpoint -q "$mount" 2>/dev/null; then
+            btrfs device stats -z "$mount" >/dev/null 2>&1
+            log "INFO" "Recovery successful for $name — error counters reset"
+            notify "$name recovered after remount. Recommend running: btrfs scrub start $mount" "warning" "${name}_recovery"
+            return 0
+        fi
+    fi
+
+    log "WARN" "Recovery failed for $name — user intervention needed"
+    notify "$name recovery failed — manual intervention required" "alert" "${name}_recovery_failed"
+    return 1
+}
+
+# === State Machine ===
+update_drive_state() {
+    local name="$1"
+    local prev="${DRIVE_STATE[$name]}"
+
+    check_drive "$name"
+    local result=$?
+
+    local new_state
+    case $result in
+        0) new_state="HEALTHY" ;;
+        1) new_state="DEGRADED" ;;
+        2) new_state="ABSENT" ;;
+    esac
+
+    if [ "$prev" != "$new_state" ]; then
+        DRIVE_STATE[$name]="$new_state"
+        log "INFO" "Drive $name: $prev → $new_state"
+        return 0  # state changed
+    fi
+    return 1  # no change
+}
+
+reconcile_pool() {
+    local wdc="${DRIVE_STATE[wdc]}"
+    local t5="${DRIVE_STATE[t5]}"
+    local new_pool_state
+
+    # Determine desired pool state
+    if [ "$wdc" = "HEALTHY" ] && [ "$t5" = "HEALTHY" ]; then
+        new_pool_state="FULL"
+    elif [ "$wdc" = "HEALTHY" ]; then
+        new_pool_state="DEGRADED_HDD_ONLY"
+    elif [ "$t5" = "HEALTHY" ]; then
+        new_pool_state="DEGRADED_T5_ONLY"
+    else
+        new_pool_state="DOWN"
+    fi
+
+    # No change needed?
+    if [ "$POOL_STATE" = "$new_pool_state" ]; then
+        return
+    fi
+
+    log "INFO" "Pool: $POOL_STATE → $new_pool_state"
+
+    # Wait for any in-progress backup before modifying pool
+    if [ "$new_pool_state" != "$POOL_STATE" ]; then
+        wait_for_backup
+    fi
+
+    # Handle transitions
+    case "$new_pool_state" in
+        DOWN)
+            pool_teardown
+            stop_borg
+            notify "All cold storage drives offline — pool down" "alert" "pool_down"
+            ;;
+        DEGRADED_HDD_ONLY)
+            if [ "$POOL_STATE" = "DOWN" ]; then
+                pool_create
+            elif [ "$POOL_STATE" = "FULL" ]; then
+                pool_remove_branch "${T5_MOUNT}"
+                notify "Samsung T5 offline — pool degraded (HDD only)" "warning" "pool_degraded_t5"
+            fi
+            start_borg
+            ;;
+        DEGRADED_T5_ONLY)
+            if [ "$POOL_STATE" = "DOWN" ]; then
+                pool_create
+            elif [ "$POOL_STATE" = "FULL" ]; then
+                pool_remove_branch "${WDC_MOUNT}"
+                notify "WDC HDD offline — pool degraded (T5 only)" "warning" "pool_degraded_wdc"
+            fi
+            start_borg
+            ;;
+        FULL)
+            if [ "$POOL_STATE" = "DOWN" ]; then
+                pool_create
+                notify "Cold storage pool online (both drives)" "normal" "pool_full"
+            elif [ "$POOL_STATE" = "DEGRADED_HDD_ONLY" ]; then
+                pool_add_branch "${T5_MOUNT}"
+                notify "Samsung T5 back online — pool fully restored" "normal" "pool_restored"
+            elif [ "$POOL_STATE" = "DEGRADED_T5_ONLY" ]; then
+                pool_add_branch "${WDC_MOUNT}"
+                notify "WDC HDD back online — pool fully restored" "normal" "pool_restored"
+            fi
+            start_borg
+            ;;
+    esac
+
+    POOL_STATE="$new_pool_state"
+}
+
+# === Health Monitoring ===
+check_btrfs_health() {
+    local name="$1"
+    local mount="${DRIVE_MOUNT[$name]}"
+
+    [ "${DRIVE_STATE[$name]}" = "HEALTHY" ] || return
+
+    local stats
+    stats=$(btrfs device stats "$mount" 2>/dev/null) || return
+
+    local total_errors=0
+    local line
+    while IFS= read -r line; do
+        local val
+        val=$(echo "$line" | awk '{print $NF}')
+        total_errors=$((total_errors + val))
+    done <<< "$stats"
+
+    local prev="${PREV_BTRFS_ERRORS[$name]}"
+    local new_errors=$((total_errors - prev))
+    PREV_BTRFS_ERRORS[$name]=$total_errors
+
+    # Save to health dir
+    echo "$stats" > "${HEALTH_DIR}/${name}_btrfs_stats"
+    echo "$total_errors" > "${HEALTH_DIR}/${name}_btrfs_errors"
+
+    if [ "$new_errors" -ge "$BTRFS_ERROR_CRIT" ]; then
+        notify "$name: $new_errors new btrfs errors (total: $total_errors) — drive may be failing" "alert" "${name}_btrfs_crit"
+    elif [ "$new_errors" -ge "$BTRFS_ERROR_WARN" ]; then
+        notify "$name: $new_errors new btrfs errors (total: $total_errors)" "warning" "${name}_btrfs_warn"
+    fi
+}
+
+check_smart_health() {
+    local name="$1"
+    local bdev="${DRIVE_BLOCKDEV[$name]}"
+
+    [ -n "$bdev" ] || return
+    [ "${DRIVE_STATE[$name]}" != "ABSENT" ] || return
+
+    local smart_json
+    smart_json=$(smartctl -j -a -d sat "$bdev" 2>/dev/null) || \
+    smart_json=$(smartctl -j -a "$bdev" 2>/dev/null) || return
+
+    echo "$smart_json" > "${HEALTH_DIR}/${name}_smart.json"
+
+    # Parse temperature
+    local temp
+    temp=$(echo "$smart_json" | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    print(d.get('temperature', {}).get('current', 0))
+except: print(0)
+" 2>/dev/null)
+
+    if [ "${temp:-0}" -ge "$SMART_TEMP_CRIT" ]; then
+        notify "$name: temperature ${temp}°C — critical!" "alert" "${name}_temp_crit"
+    elif [ "${temp:-0}" -ge "$SMART_TEMP_WARN" ]; then
+        notify "$name: temperature ${temp}°C — elevated" "warning" "${name}_temp_warn"
+    fi
+
+    # Parse overall health
+    local health
+    health=$(echo "$smart_json" | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    print(d.get('smart_status', {}).get('passed', True))
+except: print('True')
+" 2>/dev/null)
+
+    if [ "$health" = "False" ]; then
+        notify "$name: SMART health check FAILED — drive is failing!" "alert" "${name}_smart_fail"
+    fi
+}
+
+run_health_checks() {
+    for name in wdc t5; do
+        check_btrfs_health "$name"
+        check_smart_health "$name"
+    done
+}
+
+# === Pool Branch Verification ===
+verify_pool_branches() {
+    mountpoint -q "$POOL_MOUNT" 2>/dev/null || return
+
+    local actual_branches
+    actual_branches=$(getfattr -n user.mergerfs.branches --only-values "${POOL_MOUNT}/.mergerfs" 2>/dev/null) || return
+
+    for name in wdc t5; do
+        local mount="${DRIVE_MOUNT[$name]}"
+        local in_pool=false
+        echo "$actual_branches" | grep -q "$mount" && in_pool=true
+
+        if [ "${DRIVE_STATE[$name]}" = "HEALTHY" ] && ! $in_pool; then
+            log "WARN" "Drive $name is HEALTHY but missing from pool — adding"
+            pool_add_branch "$mount"
+        elif [ "${DRIVE_STATE[$name]}" != "HEALTHY" ] && $in_pool; then
+            log "WARN" "Drive $name is ${DRIVE_STATE[$name]} but still in pool — removing"
+            pool_remove_branch "$mount"
+        fi
+    done
+}
+
+# === Status Output ===
+write_status() {
+    echo "$POOL_STATE" > "${RUN_DIR}/pool.status"
+    echo "${DRIVE_STATE[wdc]}" > "${RUN_DIR}/wdc.status"
+    echo "${DRIVE_STATE[t5]}" > "${RUN_DIR}/t5.status"
+
+    # Machine-readable JSON for potential web UI consumption
+    cat > "${RUN_DIR}/status.json" << EOJSON
+{
+  "pool": "$POOL_STATE",
+  "wdc": {"state": "${DRIVE_STATE[wdc]}", "mount": "${WDC_MOUNT}", "blockdev": "${DRIVE_BLOCKDEV[wdc]:-none}"},
+  "t5": {"state": "${DRIVE_STATE[t5]}", "mount": "${T5_MOUNT}", "blockdev": "${DRIVE_BLOCKDEV[t5]:-none}"},
+  "borg_started": $BORG_STARTED,
+  "timestamp": "$(date -Iseconds)"
+}
+EOJSON
+}
+
+# === Cleanup ===
+cleanup() {
+    log "INFO" "Watchdog shutting down"
+    rm -f "$PID_FILE"
+    write_status
+    exit 0
+}
+
+# === Status Command ===
+if [ "${1:-}" = "status" ]; then
+    if [ -f "${RUN_DIR}/status.json" ]; then
+        cat "${RUN_DIR}/status.json"
+    else
+        echo "Watchdog not running"
+    fi
+    exit 0
+fi
+
+# === Main ===
+trap cleanup SIGTERM SIGINT SIGHUP
+
+# PID file
+if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    echo "Watchdog already running (PID $(cat "$PID_FILE"))"
+    exit 1
+fi
+echo $$ > "$PID_FILE"
+
+log "INFO" "========================================="
+log "INFO" "borg-cold-watchdog starting (PID $$)"
+log "INFO" "========================================="
+
+# Main loop
+while true; do
+    now=$(date +%s)
+    state_changed=false
+
+    # Phase 1: Check drive presence
+    for name in wdc t5; do
+        if update_drive_state "$name"; then
+            state_changed=true
+
+            # Handle transitions
+            case "${DRIVE_STATE[$name]}" in
+                DEGRADED)
+                    # Try automatic recovery
+                    if attempt_recovery "$name"; then
+                        DRIVE_STATE[$name]="HEALTHY"
+                        state_changed=true
+                    fi
+                    ;;
+                ABSENT)
+                    local label
+                    [ "$name" = "wdc" ] && label="WDC HDD" || label="Samsung T5"
+                    notify "$label disconnected" "warning" "${name}_absent"
+                    ;;
+            esac
+        fi
+    done
+
+    # Phase 2: Reconcile pool if anything changed
+    if $state_changed; then
+        reconcile_pool
+    fi
+
+    # Phase 3: Health checks (periodic)
+    if (( now - LAST_HEALTH_CHECK >= HEALTH_INTERVAL )); then
+        run_health_checks
+        LAST_HEALTH_CHECK=$now
+    fi
+
+    # Phase 4: Pool branch verification (periodic)
+    if (( now - LAST_POOL_VERIFY >= POOL_VERIFY_INTERVAL )); then
+        verify_pool_branches
+        LAST_POOL_VERIFY=$now
+    fi
+
+    # Phase 5: Write status
+    write_status
+
+    # Phase 6: Log rotation (every loop, cheap check)
+    rotate_log
+
+    sleep "$POLL_INTERVAL"
+done
